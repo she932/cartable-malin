@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
-import { Camera, Plus, X, Trash2, Users, ShoppingCart, Loader2, Check, Pencil, Sparkles, AlertCircle, ChevronRight, Tag, FileText } from "lucide-react";
+import { Camera, Plus, X, Trash2, Users, ShoppingCart, Loader2, Check, Pencil, Sparkles, AlertCircle, ChevronRight, Tag, FileText, RefreshCw } from "lucide-react";
 
 /* ---------------------------------------------------------------
    TOKENS
@@ -213,11 +213,33 @@ const paperStyle = {
 };
 
 /* ---------------------------------------------------------------
+   PERSISTANCE LOCALE
+   Tout l'état utile est enregistré dans le stockage du téléphone
+   (localStorage) : fermer puis rouvrir l'appli ne perd plus rien.
+   Les prix déjà estimés sont aussi conservés, ce qui évite de
+   relancer une recherche web (payante) à chaque rechargement.
+--------------------------------------------------------------- */
+const STORAGE_KEY = "cartable-malin:v1";
+
+function loadSavedState() {
+  if (typeof window === "undefined" || !window.localStorage) return null;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+const SAVED = loadSavedState();
+
+/* ---------------------------------------------------------------
    MAIN APP
 --------------------------------------------------------------- */
 export default function App() {
-  const [children, setChildren] = useState([{ id: uid(), name: "Léo", color: CHILD_COLORS[0], items: [] }]);
-  const [activeChildId, setActiveChildId] = useState(null);
+  const [children, setChildren] = useState(
+    SAVED?.children?.length ? SAVED.children : [{ id: uid(), name: "Léo", color: CHILD_COLORS[0], items: [] }]
+  );
+  const [activeChildId, setActiveChildId] = useState(SAVED?.activeChildId ?? null);
   const [view, setView] = useState("scan"); // scan | family | prices
   const [addingChild, setAddingChild] = useState(false);
   const [newChildName, setNewChildName] = useState("");
@@ -225,13 +247,36 @@ export default function App() {
   const [error, setError] = useState("");
   const [pendingSubject, setPendingSubject] = useState("");
   const [pendingFiles, setPendingFiles] = useState([]); // [{ base64, mediaType, name, preview }]
-  const [priceOverrides, setPriceOverrides] = useState({}); // key -> [p1,p2,p3] (manual corrections)
-  const [autoPrices, setAutoPrices] = useState({}); // key -> [p1,p2,p3] (fetched automatically)
-  const [pricesStatus, setPricesStatus] = useState("idle"); // idle | loading | done | error
-  const [pricesUpdatedAt, setPricesUpdatedAt] = useState(null);
-  const [ownedKeys, setOwnedKeys] = useState({}); // key -> true si déjà à la maison
-  const [cartKeys, setCartKeys] = useState({}); // key -> true si déjà mis dans le panier (pendant les courses)
+  const [priceOverrides, setPriceOverrides] = useState(SAVED?.priceOverrides ?? {}); // key -> [p1,p2,p3] (manual corrections)
+  const [autoPrices, setAutoPrices] = useState(SAVED?.autoPrices ?? {}); // key -> [p1,p2,p3] (fetched automatically)
+  const [pricesStatus, setPricesStatus] = useState(
+    SAVED?.autoPrices && Object.keys(SAVED.autoPrices).length ? "done" : "idle"
+  ); // idle | loading | done | error
+  const [pricesUpdatedAt, setPricesUpdatedAt] = useState(SAVED?.pricesUpdatedAt ? new Date(SAVED.pricesUpdatedAt) : null);
+  const [ownedKeys, setOwnedKeys] = useState(SAVED?.ownedKeys ?? {}); // key -> true si déjà à la maison
+  const [cartKeys, setCartKeys] = useState(SAVED?.cartKeys ?? {}); // key -> true si déjà mis dans le panier (pendant les courses)
   const fileInputRef = useRef(null);
+
+  /* ---------- sauvegarde automatique dans le téléphone ---------- */
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          children,
+          activeChildId,
+          priceOverrides,
+          autoPrices,
+          ownedKeys,
+          cartKeys,
+          pricesUpdatedAt: pricesUpdatedAt ? pricesUpdatedAt.toISOString() : null,
+        })
+      );
+    } catch {
+      /* quota plein ou navigation privée : on ignore silencieusement */
+    }
+  }, [children, activeChildId, priceOverrides, autoPrices, ownedKeys, cartKeys, pricesUpdatedAt]);
 
   function toggleOwned(key) {
     setOwnedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -393,24 +438,36 @@ export default function App() {
 
   const totalArticles = familyGroups.reduce((s, g) => s + g.quantity, 0);
 
-  /* ---------- pricing ---------- */
-  const groupsSignature = familyGroups.map((g) => `${g.key}:${g.quantity}`).join("|");
+  /* ---------- pricing ----------
+     Pour maîtriser le coût (chaque estimation = une recherche web
+     facturée), on NE relance PLUS automatiquement à chaque modif.
+     Une estimation est lancée uniquement :
+       - quand on ouvre l'onglet « Comparatif prix »,
+       - et seulement pour les articles qui n'ont pas encore de prix.
+     Un bouton « Réactualiser » permet de tout re-estimer à la demande. */
+  async function runPriceFetch(groupsToFetch) {
+    if (groupsToFetch.length === 0) return;
+    setPricesStatus("loading");
+    try {
+      const result = await fetchAutoPrices(groupsToFetch);
+      setAutoPrices((prev) => ({ ...prev, ...result }));
+      setPricesStatus("done");
+      setPricesUpdatedAt(new Date());
+    } catch {
+      setPricesStatus("error");
+    }
+  }
 
+  // Articles qui n'ont encore ni prix estimé ni prix corrigé à la main.
+  const missingPriceGroups = familyGroups.filter((g) => !priceOverrides[g.key] && !autoPrices[g.key]);
+
+  // À l'ouverture de l'onglet Prix : estime seulement ce qui manque.
   useEffect(() => {
-    if (familyGroups.length === 0) return;
-    const timer = setTimeout(() => {
-      setPricesStatus("loading");
-      fetchAutoPrices(familyGroups)
-        .then((result) => {
-          setAutoPrices(result);
-          setPricesStatus("done");
-          setPricesUpdatedAt(new Date());
-        })
-        .catch(() => setPricesStatus("error"));
-    }, 900);
-    return () => clearTimeout(timer);
+    if (view !== "prices") return;
+    if (pricesStatus === "loading") return;
+    if (missingPriceGroups.length > 0) runPriceFetch(missingPriceGroups);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groupsSignature]);
+  }, [view]);
 
   function getPrices(group) {
     if (priceOverrides[group.key]) return priceOverrides[group.key];
@@ -845,26 +902,46 @@ export default function App() {
                     </div>
                   ))}
                 </div>
-                <div className="flex items-center gap-1.5 text-xs mb-4" style={{ color: "#8B97A8" }}>
-                  {pricesStatus === "loading" && (
-                    <>
-                      <Loader2 size={12} className="animate-spin" /> Mise à jour automatique des prix…
-                    </>
-                  )}
-                  {pricesStatus === "done" && pricesUpdatedAt && (
-                    <>
-                      <Check size={12} color="#3F9142" /> Prix estimés automatiquement (recherche web), mis à jour à{" "}
-                      {pricesUpdatedAt.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })} — encore
-                      approximatifs, tu peux corriger un montant en le touchant.
-                    </>
-                  )}
-                  {pricesStatus === "error" && (
-                    <>
-                      <AlertCircle size={12} color="#B23A2E" /> Mise à jour automatique indisponible, prix indicatifs
-                      affichés en attendant — modifiables à la main.
-                    </>
-                  )}
-                  {pricesStatus === "idle" && "Prix indicatifs en attente d'estimation automatique…"}
+                <div className="flex items-start justify-between gap-3 mb-4">
+                  <div className="flex items-center gap-1.5 text-xs flex-1" style={{ color: "#8B97A8" }}>
+                    {pricesStatus === "loading" && (
+                      <>
+                        <Loader2 size={12} className="animate-spin" /> Estimation des prix en cours…
+                      </>
+                    )}
+                    {pricesStatus === "done" && pricesUpdatedAt && (
+                      <>
+                        <Check size={12} color="#3F9142" /> Prix estimés (recherche web), mis à jour à{" "}
+                        {pricesUpdatedAt.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })} — encore
+                        approximatifs, tu peux corriger un montant en le touchant.
+                      </>
+                    )}
+                    {pricesStatus === "error" && (
+                      <>
+                        <AlertCircle size={12} color="#B23A2E" /> Estimation indisponible, prix indicatifs affichés en
+                        attendant — modifiables à la main.
+                      </>
+                    )}
+                    {pricesStatus === "idle" && "Prix indicatifs affichés. Touche « Réactualiser » pour une estimation web."}
+                  </div>
+                  <button
+                    onClick={() => runPriceFetch(familyGroups)}
+                    disabled={pricesStatus === "loading"}
+                    className="shrink-0 flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium border"
+                    style={{
+                      borderColor: "#C7DCEC",
+                      color: "#24324A",
+                      background: "#fff",
+                      opacity: pricesStatus === "loading" ? 0.6 : 1,
+                    }}
+                  >
+                    {pricesStatus === "loading" ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <RefreshCw size={13} />
+                    )}
+                    Réactualiser
+                  </button>
                 </div>
 
                 <div className="space-y-6">

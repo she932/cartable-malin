@@ -1,0 +1,14 @@
+# Dépendances
+node_modules/
+
+# Build de production
+dist/
+
+# Clé API et variables d'environnement locales — NE JAMAIS committer
+.env
+.env.local
+.env.*.local
+
+# Logs et fichiers système
+npm-debug.log*
+.DS_Store
